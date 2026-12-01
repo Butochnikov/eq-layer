@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import ModuleType
+
 from . import en, ru, tr
 
 SUPPORTED_LANGUAGES = ("tr", "en", "ru")
@@ -29,14 +31,14 @@ ABSOLUTE_PRIVACY_PROMISES: tuple[str, ...] = tr.ABSOLUTE_PRIVACY_PROMISES + en.A
 STANCE_ADMISSIONS: tuple[str, ...] = tr.STANCE_ADMISSIONS + en.STANCE_ADMISSIONS + ru.STANCE_ADMISSIONS
 GENERIC_PHRASES: tuple[str, ...] = tr.GENERIC_PHRASES + en.GENERIC_PHRASES + ru.GENERIC_PHRASES
 
-_MODULES = {
+_MODULES: dict[str, ModuleType] = {
     "tr": tr,
     "en": en,
     "ru": ru,
 }
 
 
-def get_lexicon(lang: str = "all"):
+def get_lexicon(lang: str = "all") -> ModuleType:
     """Retrieve language-specific or merged lexicon module."""
     if lang == "all":
         import eq_layer.i18n as merged

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from importlib import resources
-from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any
 
-from ._deps import missing_joblib, OptionalDependencyError
+from ._deps import OptionalDependencyError
 from .intent import HeuristicIntent, IntentState
-from .intent_belief import IntentBelief, decide_intent_action
-from .model_state import FITTED, validate_state
+from .intent_belief import IntentBelief, decide_intent_action, fuse_dialogue_evidence
 
 DEFAULT_TRANSFORMER_MODEL = "cointegrated/rubert-tiny2"
 
@@ -28,7 +27,11 @@ def _missing_transformer(purpose: str, cause: BaseException) -> OptionalDependen
 class TransformerEmbeddingPipeline:
     """Extracts dense sentence embeddings using HuggingFace Transformers and PyTorch."""
 
-    def __init__(self, model_name: str = DEFAULT_TRANSFORMER_MODEL, device: str | None = None) -> None:
+    def __init__(
+        self,
+        model_name: str = DEFAULT_TRANSFORMER_MODEL,
+        device: str | None = None,
+    ) -> None:
         try:
             import torch
             from transformers import AutoModel, AutoTokenizer
@@ -47,7 +50,7 @@ class TransformerEmbeddingPipeline:
                 "Ensure model weights are available locally or cached."
             ) from exc
 
-    def embed(self, texts: Sequence[str], batch_size: int = 32):
+    def embed(self, texts: Sequence[str], batch_size: int = 32) -> Any:
         import torch
 
         all_embeddings = []
@@ -82,7 +85,7 @@ class TransformerIntent:
 
     name: str = "transformer-intent"
     model_name: str = DEFAULT_TRANSFORMER_MODEL
-    classifier: object | None = None
+    classifier: Any = None
     embedder: TransformerEmbeddingPipeline | None = None
     classes_: list[str] = field(default_factory=list)
     training_examples: int = 0
@@ -92,7 +95,7 @@ class TransformerIntent:
     def from_bundled(
         cls,
         model_name: str = DEFAULT_TRANSFORMER_MODEL,
-    ) -> "TransformerIntent":
+    ) -> TransformerIntent:
         data = resources.files("eq_layer").joinpath("data", "intent_train.jsonl")
         with data.open("r", encoding="utf-8") as fh:
             records = [json.loads(line) for line in fh if line.strip()]
@@ -100,7 +103,7 @@ class TransformerIntent:
         adapter.fit(records)
         return adapter
 
-    def fit(self, records: Iterable[dict]) -> "TransformerIntent":
+    def fit(self, records: Iterable[dict[str, Any]]) -> TransformerIntent:
         try:
             from sklearn.linear_model import LogisticRegression
         except ImportError as exc:
@@ -125,7 +128,7 @@ class TransformerIntent:
         self.training_examples = len(rows)
         return self
 
-    def infer(self, messages: list[dict]) -> IntentState:
+    def infer(self, messages: list[dict[str, Any]]) -> IntentState:
         if self.classifier is None or self.embedder is None:
             raise RuntimeError("TransformerIntent is not fitted.")
 
@@ -181,5 +184,76 @@ class TransformerIntent:
                 f"model:{self.model_name}",
             ),
             belief=belief,
+            risk_decision=decision,
+        )
+
+    def reconcile_with_dialogue_evidence(
+        self,
+        state: IntentState,
+        messages: list[dict[str, Any]],
+        signals: object | None,
+    ) -> IntentState:
+        """Fuse dialogue-act evidence into the posterior for FullEQPipeline."""
+        if state.belief is None:
+            return state
+
+        user_turns = [
+            str(message.get("content", ""))
+            for message in messages
+            if message.get("role") == "user"
+        ]
+        current = user_turns[-1].strip() if user_turns else ""
+
+        act = getattr(signals, "act", None) if signals is not None else None
+        act_confidence = (
+            float(getattr(signals, "act_confidence", 0.0))
+            if signals is not None
+            else 0.0
+        )
+        fused, fusion_evidence = fuse_dialogue_evidence(
+            state.belief,
+            text=current,
+            dialogue_act=act,
+            act_confidence=act_confidence,
+        )
+        if not fusion_evidence:
+            return state
+
+        decision = decide_intent_action(fused)
+        kind = decision.selected_intent or "unknown"
+        explicit = kind in {
+            "action_request",
+            "status_check",
+            "explanation",
+            "question",
+        }
+        needs_clarification = decision.action == "clarify"
+        response_mode = {
+            "action_request": "execute",
+            "status_check": "direct",
+            "explanation": "explain",
+            "question": "direct",
+            "statement": "contextual",
+            "unknown": "clarify",
+        }[kind]
+
+        return replace(
+            state,
+            kind=kind,
+            canonical_request=self.fallback._canonical(
+                kind,
+                current,
+                state.constraints,
+            ),
+            response_mode=response_mode,
+            confidence=round(fused.top_probability, 4),
+            explicit=explicit,
+            needs_clarification=needs_clarification,
+            evidence=state.evidence + tuple(
+                f"belief_fusion:{item}" for item in fusion_evidence
+            ) + (
+                f"fused_routing:{decision.rationale}",
+            ),
+            belief=fused,
             risk_decision=decision,
         )

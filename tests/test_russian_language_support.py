@@ -8,10 +8,8 @@ from eq_layer.affect import HeuristicAffect
 from eq_layer.auditor import AuditContext, ResponseAuditor
 from eq_layer.dialogue_reference import infer_dialogue_reference
 from eq_layer.intent import HeuristicIntent
-from eq_layer.steer import Steer, GENERIC_PHRASES
-from eq_layer.textnorm import normalise_light, normalise_plain, normalise_match
-from eq_layer.policies import REGISTRY, Selector
-from eq_layer.actions import compose_action
+from eq_layer.steer import GENERIC_PHRASES
+from eq_layer.textnorm import normalise_light, normalise_match, normalise_plain
 
 try:
     from eq_layer.trained_intent import TrainedIntent
@@ -151,3 +149,29 @@ def test_russian_trained_intent_inference() -> None:
     res = clf.infer([{"role": "user", "content": "Почини падение сервера при запуске"}])
     assert res.kind == "action_request"
     assert res.confidence > 0.3
+
+
+def test_russian_bare_gotovo_is_statement_not_status_check() -> None:
+    intent = HeuristicIntent().infer([{"role": "user", "content": "Готово"}])
+    assert intent.kind == "statement"
+    assert intent.response_mode == "contextual"
+
+
+def test_russian_fault_report_is_not_a_correction() -> None:
+    messages = [
+        {"role": "user", "content": "Запусти тесты"},
+        {"role": "assistant", "content": "Готово, все тесты прошли."},
+        {"role": "user", "content": "Не работает после перезапуска"},
+    ]
+    affect = HeuristicAffect().infer(messages)
+    assert affect.subtext != "correction"
+
+
+def test_russian_explicit_correction_is_still_detected() -> None:
+    messages = [
+        {"role": "user", "content": "Сделай таблицу"},
+        {"role": "assistant", "content": "Вот график."},
+        {"role": "user", "content": "Нет, я не это имел в виду"},
+    ]
+    affect = HeuristicAffect().infer(messages)
+    assert affect.subtext == "correction"

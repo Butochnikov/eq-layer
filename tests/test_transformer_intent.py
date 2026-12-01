@@ -5,12 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from eq_layer._deps import OptionalDependencyError
 from eq_layer.transformer_intent import (
-    DEFAULT_TRANSFORMER_MODEL,
     TransformerIntent,
     _missing_transformer,
 )
-from eq_layer._deps import OptionalDependencyError
 
 
 class MockTransformerEmbedder:
@@ -77,3 +76,44 @@ def test_transformer_intent_unfitted_raises() -> None:
     adapter = TransformerIntent()
     with pytest.raises(RuntimeError, match="is not fitted"):
         adapter.infer([{"role": "user", "content": "тест"}])
+
+
+def test_transformer_intent_reconciles_dialogue_evidence_in_pipeline() -> None:
+    from types import SimpleNamespace
+
+    from eq_layer.affect import HeuristicAffect
+    from eq_layer.policies import Selector
+    from eq_layer.response_experiment import FullEQPipeline
+    from eq_layer.tracker import ConversationTracker
+    from eq_layer.trained_subtext import SubtextDecision
+
+    class StubSubtext:
+        def infer(self, messages, affect, annotated=None):  # noqa: ANN001
+            return SubtextDecision(
+                label="statement",
+                confidence=1.0,
+                signals=SimpleNamespace(act="action_request", act_confidence=0.9),
+                evidence_level="derived",
+                evidence=(),
+            )
+
+    records = [
+        {"text": "Исправь эту ошибку", "label": "action_request"},
+        {"text": "Добавь файл", "label": "action_request"},
+        {"text": "Почему падает сервер?", "label": "explanation"},
+        {"text": "Как работает алгоритм?", "label": "explanation"},
+    ]
+    adapter = TransformerIntent(embedder=MockTransformerEmbedder()).fit(records)
+    pipeline = FullEQPipeline(
+        tracker=ConversationTracker(affect=HeuristicAffect(), subtext=StubSubtext()),
+        intent=adapter,
+        selector=Selector(),
+    )
+
+    steered, metadata = pipeline.steer_messages(
+        [{"role": "user", "content": "Исправь ошибку"}]
+    )
+
+    assert steered[0]["role"] == "system"
+    assert "intent_kind_raw" in metadata
+    assert "intent_belief_raw" in metadata
